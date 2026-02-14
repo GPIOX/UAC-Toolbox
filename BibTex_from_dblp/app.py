@@ -23,12 +23,87 @@ if HTTP_PROXY or HTTPS_PROXY:
 class SearchRequest(BaseModel):
     keywords: List[str]
     max_results: int = 10
+    source: str = "dblp"
+    api_key: Optional[str] = None
 
 class BibEntry(BaseModel):
     title: str
     authors: str
     year: Optional[str]
     bibtex: str
+
+def get_google_scholar_data(api_key: str, query: str) -> Optional[dict]:
+    url = "https://serpapi.com/search.json"
+    params = {
+        "engine": "google_scholar",
+        "q": query,
+        "api_key": api_key,
+        "num": 1
+    }
+    
+    try:
+        response = requests.get(url, params=params, timeout=30, proxies=PROXIES)
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        
+        if "organic_results" in data and len(data["organic_results"]) > 0:
+            result = data["organic_results"][0]
+            
+            # Extract metadata
+            title = result.get("title", "N/A")
+            
+            # Authors and Year extraction
+            pub_info = result.get("publication_info", {})
+            summary = pub_info.get("summary", "")
+            
+            authors = "Unknown"
+            year = "N/A"
+            
+            if summary:
+                parts = summary.split(" - ")
+                if len(parts) >= 1:
+                    authors = parts[0]
+                if len(parts) >= 2:
+                    import re
+                    year_match = re.search(r'\d{4}', parts[1])
+                    if year_match:
+                        year = year_match.group(0)
+
+            # Fetch BibTeX
+            bibtex = ""
+            if "inline_links" in result and "serpapi_cite_link" in result["inline_links"]:
+                cite_url = result["inline_links"]["serpapi_cite_link"]
+                cite_url += f"&api_key={api_key}"
+                
+                try:
+                    cite_response = requests.get(cite_url, timeout=30, proxies=PROXIES)
+                    if cite_response.status_code == 200:
+                        cite_data = cite_response.json()
+                        if "links" in cite_data:
+                            for link in cite_data["links"]:
+                                if link["name"] == "BibTeX":
+                                    bibtex_url = link["link"]
+                                    headers = {
+                                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                                    }
+                                    bib_resp = requests.get(bibtex_url, headers=headers, timeout=30, proxies=PROXIES)
+                                    if bib_resp.status_code == 200:
+                                        bibtex = bib_resp.text
+                                    break
+                except Exception:
+                    pass
+
+            if bibtex:
+                 return {
+                    'title': title,
+                    'authors': authors,
+                    'year': year,
+                    'bibtex': bibtex
+                 }
+    except Exception:
+        pass
+    return None
 
 def generate_bibtex_simple(title: str, authors: List[str], year: Optional[str], url: Optional[str]) -> str:
     import re
@@ -117,16 +192,25 @@ def search_dblp(query: str, num_results: int = 10) -> List[dict]:
 async def search_papers(request: SearchRequest):
     all_results = []
     for i, keyword in enumerate(request.keywords):
-        papers = search_dblp(keyword, request.max_results)
-        for paper in papers:
-            all_results.append({
-                'title': paper.get('title', 'N/A'),
-                'authors': ', '.join(paper.get('authors', [])) if paper.get('authors') else 'N/A',
-                'year': str(paper.get('year', 'N/A')),
-                'bibtex': paper.get('bibtex', '')
-            })
+        if request.source == "google_scholar" and request.api_key:
+            # Google Scholar logic
+            paper = get_google_scholar_data(request.api_key, keyword)
+            if paper:
+                all_results.append(paper)
+        else:
+            # DBLP logic
+            papers = search_dblp(keyword, request.max_results)
+            for paper in papers:
+                all_results.append({
+                    'title': paper.get('title', 'N/A'),
+                    'authors': ', '.join(paper.get('authors', [])) if isinstance(paper.get('authors'), list) else str(paper.get('authors', 'N/A')),
+                    'year': str(paper.get('year', 'N/A')),
+                    'bibtex': paper.get('bibtex', '')
+                })
+        
         if i < len(request.keywords) - 1:
             time.sleep(1.0)
+    
     if not all_results:
         return {"total": 0, "results": []}
     return {"total": len(all_results), "results": all_results}
@@ -139,6 +223,28 @@ async def check_dblp():
         return {"reachable": ok}
     except Exception:
         return {"reachable": False}
+
+@app.get("/api/check-serpapi")
+async def check_serpapi():
+    try:
+        # Check connection to SerpApi base URL
+        r = requests.get('https://serpapi.com/', timeout=10, proxies=PROXIES)
+        ok = r.status_code == 200
+        return {"reachable": ok}
+    except Exception:
+        return {"reachable": False}
+
+@app.get("/api/check-serpapi-usage")
+async def check_serpapi_usage(api_key: str):
+    try:
+        url = "https://serpapi.com/account"
+        params = {"api_key": api_key}
+        r = requests.get(url, params=params, timeout=10, proxies=PROXIES)
+        if r.status_code == 200:
+            return r.json()
+        return {"error": "无法获取用量信息"}
+    except Exception:
+        return {"error": "网络连接错误"}
 
 @app.post("/api/download")
 async def download_bibtex(results: List[BibEntry]):
@@ -310,14 +416,43 @@ async def read_root():
                             <li>系统自动匹配并生成 BibTeX</li>
                             <li>支持批量下载结果</li>
                         </ol>
-                        <div class="mt-4 text-xs text-gray-400 bg-gray-50 p-2 rounded border border-gray-100">
+                        <div id="sourceTip" class="mt-4 text-xs text-gray-400 bg-gray-50 p-2 rounded border border-gray-100">
                             无需 API Key，直接可用
                         </div>
                     </div>
 
                     <!-- 控制表单 -->
                     <div class="glass rounded-2xl p-6">
+                        <!-- Source Selector -->
                         <div class="mb-4">
+                            <label class="block text-sm font-semibold text-gray-700 mb-2">数据来源</label>
+                            <div class="flex gap-4">
+                                <label class="flex items-center gap-2 cursor-pointer">
+                                    <input type="radio" name="source" value="dblp" checked onchange="toggleSource()" class="w-4 h-4 text-indigo-600 focus:ring-indigo-500">
+                                    <span class="text-sm text-gray-700">DBLP</span>
+                                </label>
+                                <label class="flex items-center gap-2 cursor-pointer">
+                                    <input type="radio" name="source" value="google_scholar" onchange="toggleSource()" class="w-4 h-4 text-indigo-600 focus:ring-indigo-500">
+                                    <span class="text-sm text-gray-700">Google Scholar</span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <!-- API Key Input (Hidden by default) -->
+                        <div id="apiKeyField" class="mb-4 hidden">
+                            <label for="apiKey" class="block text-sm font-semibold text-gray-700 mb-2">
+                                SerpApi Key <span class="text-red-500">*</span>
+                            </label>
+                            <input type="password" id="apiKey" placeholder="输入 SerpApi Key" onchange="updateSerpApiUsage()"
+                                class="w-full px-4 py-2 rounded-lg border border-gray-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition-all bg-white/50">
+                            <p class="text-xs text-gray-400 mt-1">Google Scholar 搜索必需</p>
+                            <div id="usageInfo" class="mt-2 text-xs p-2 rounded hidden bg-blue-50 text-blue-700 border border-blue-100 flex items-center gap-2">
+                                <i class="fa-solid fa-chart-pie"></i>
+                                <span id="usageText">正在获取用量信息...</span>
+                            </div>
+                        </div>
+
+                        <div class="mb-4" id="maxResultsField">
                             <label for="maxResults" class="block text-sm font-semibold text-gray-700 mb-2">
                                 每项最大结果数
                             </label>
@@ -365,12 +500,21 @@ async def read_root():
         <script>
             let currentResults = [];
             
-            window.addEventListener('DOMContentLoaded', checkAPIStatus);
+            window.addEventListener('DOMContentLoaded', () => checkAPIStatus('dblp'));
             
-            async function checkAPIStatus() {
+            async function checkAPIStatus(source) {
                 const statusDiv = document.getElementById('apiStatus');
+                const name = source === 'google_scholar' ? 'Google Scholar (SerpApi)' : 'DBLP';
+                const endpoint = source === 'google_scholar' ? 'api/check-serpapi' : 'api/check-dblp';
+                
+                statusDiv.className = 'mb-8 p-4 rounded-xl glass border-l-4 border-indigo-500 flex items-center gap-3 animate-pulse';
+                statusDiv.innerHTML = `
+                    <i class="fa-solid fa-circle-notch fa-spin text-indigo-600"></i>
+                    <span class="font-medium text-gray-700">正在检查 ${name} 连通性...</span>
+                `;
+
                 try {
-                    const response = await fetch('api/check-dblp');
+                    const response = await fetch(endpoint);
                     const data = await response.json();
                     
                     statusDiv.classList.remove('animate-pulse');
@@ -382,7 +526,7 @@ async def read_root():
                             </div>
                             <div>
                                 <h4 class="font-bold text-green-800">服务正常</h4>
-                                <p class="text-sm text-green-600">已成功连接至 DBLP 数据库</p>
+                                <p class="text-sm text-green-600">已成功连接至 ${name}</p>
                             </div>
                         `;
                     } else {
@@ -396,20 +540,87 @@ async def read_root():
                         </div>
                         <div>
                             <h4 class="font-bold text-yellow-800">连接受限</h4>
-                            <p class="text-sm text-yellow-600">无法直接访问 DBLP，请检查网络连接</p>
+                            <p class="text-sm text-yellow-600">无法直接访问 ${name}，请检查网络连接</p>
                         </div>
                     `;
                     console.error('Failed to check API status:', error);
                 }
             }
             
+            function toggleSource() {
+                const source = document.querySelector('input[name="source"]:checked').value;
+                const apiKeyField = document.getElementById('apiKeyField');
+                const maxResultsField = document.getElementById('maxResultsField');
+                const sourceTip = document.getElementById('sourceTip');
+                
+                checkAPIStatus(source);
+
+                if (source === 'google_scholar') {
+                    apiKeyField.classList.remove('hidden');
+                    maxResultsField.classList.add('hidden');
+                    sourceTip.textContent = '使用 SerpAPI';
+                    updateSerpApiUsage();
+                } else {
+                    apiKeyField.classList.add('hidden');
+                    maxResultsField.classList.remove('hidden');
+                    sourceTip.textContent = '无需 API Key，直接可用';
+                }
+            }
+
+            async function updateSerpApiUsage() {
+                const apiKey = document.getElementById('apiKey').value;
+                const usageInfo = document.getElementById('usageInfo');
+                const usageText = document.getElementById('usageText');
+
+                if (!apiKey) {
+                    usageInfo.classList.add('hidden');
+                    return;
+                }
+
+                usageInfo.classList.remove('hidden');
+                usageText.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 正在获取用量...';
+                
+                try {
+                    const response = await fetch(`api/check-serpapi-usage?api_key=${encodeURIComponent(apiKey)}`);
+                    const data = await response.json();
+
+                    if (data.error) {
+                        usageText.innerHTML = `<span class="text-red-600">${data.error}</span>`;
+                    } else {
+                        // Display usage based on plan type
+                        const searchesLeft = data.total_searches_left || 0;
+                        const planName = data.plan_name || 'Free';
+                        const monthUsage = data.this_month_usage || 0;
+                        const monthLimit = data.searches_per_month || 0;
+                        
+                        usageText.innerHTML = `
+                            <div class="flex flex-col gap-1">
+                                <span class="font-bold">${planName}</span>
+                                <span>剩余搜索次数: <strong>${searchesLeft}</strong> / ${monthLimit}</span>
+                                <span class="text-gray-500">本月已用: ${monthUsage}</span>
+                            </div>
+                        `;
+                    }
+                } catch (error) {
+                    usageText.innerHTML = '<span class="text-red-600">无法连接至服务器</span>';
+                }
+            }
+
             async function searchPapers() {
                 const keywordsText = document.getElementById('keywords').value;
                 const maxResults = parseInt(document.getElementById('maxResults').value);
+                const source = document.querySelector('input[name="source"]:checked').value;
+                const apiKey = document.getElementById('apiKey').value;
+
                 const keywords = keywordsText.split('\\n').map(k => k.trim()).filter(k => k.length > 0);
                 
                 if (keywords.length === 0) {
                     alert('请输入至少一个关键词或论文标题！');
+                    return;
+                }
+
+                if (source === 'google_scholar' && !apiKey) {
+                    alert('请填写 SerpApi Key！');
                     return;
                 }
                 
@@ -434,7 +645,12 @@ async def read_root():
                     const response = await fetch('api/search', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ keywords: keywords, max_results: maxResults })
+                        body: JSON.stringify({ 
+                            keywords: keywords, 
+                            max_results: maxResults,
+                            source: source,
+                            api_key: apiKey
+                        })
                     });
                     
                     if (!response.ok) throw new Error('Search failed');
@@ -442,6 +658,10 @@ async def read_root():
                     const data = await response.json();
                     currentResults = data.results;
                     
+                    if (source === 'google_scholar') {
+                        updateSerpApiUsage();
+                    }
+
                     if (data.total === 0) {
                         resultsDiv.innerHTML = `
                             <div class="glass rounded-2xl p-8 text-center border border-red-200 bg-red-50/30">

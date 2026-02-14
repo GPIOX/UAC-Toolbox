@@ -279,7 +279,7 @@ async def read_portal():
                 <!-- Hero 区域 -->
                 <div class="text-center mb-16 relative">
                     <div class="inline-block p-2 px-4 rounded-full bg-indigo-50 border border-indigo-100 text-indigo-600 text-xs font-semibold mb-6 animate-bounce">
-                        ✨ 新功能：支持 DBLP 批量检索
+                        ✨ 新功能：支持 DBLP和Google Scholar 批量检索
                     </div>
                     <h1 class="text-5xl md:text-6xl font-extrabold text-gray-900 mb-6 tracking-tight leading-tight">
                         UAC <span class="text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 to-purple-600">313</span> 工具箱

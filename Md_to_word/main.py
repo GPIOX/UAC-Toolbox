@@ -32,7 +32,11 @@ try:
 except OSError:
     # 如果找不到 pandoc，尝试下载
     print("Pandoc not found. Attempting to download...")
-    pypandoc.download_pandoc()
+    try:
+        pypandoc.download_pandoc()
+    except Exception as e:
+        print(f"Failed to download pandoc: {e}")
+        print("Please install pandoc manually or check your network connection.")
 
 @app.post("/convert")
 async def convert_md_to_word(
